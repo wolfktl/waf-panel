@@ -31,17 +31,18 @@ docker compose up -d --build
 
 ```yaml
     volumes:
-      - /mnt/storage/data/crowdsec:/data/cs      # blocklist.rsc, whitelist.txt (CrowdSec)
-      - /mnt/storage/auto-block-waf:/data/waf    # list/blocked.rsc, state/whitelist.txt (WAF)
+      - /mnt/storage/data:/data                            # crowdsec/blocklist.rsc, waf/blocked.rsc
+      - /mnt/storage/crowdsec:/data/csroot                 # whitelist.txt (CrowdSec)
+      - /mnt/storage/auto-block-waf/state:/data/wafstate   # whitelist.txt (WAF)
 ```
 
 Пути к файлам внутри контейнера — в `.env`:
 ```ini
-CS_BLOCKLIST=/data/cs/blocklist.rsc
-CS_WHITELIST=/data/cs/whitelist.txt
-WAF_BLOCKLIST=/data/waf/list/blocked.rsc
-WAF_WHITELIST=/data/waf/state/whitelist.txt
-HISTORY_LOG=/data/cs/panel-history.log
+CS_BLOCKLIST=/data/crowdsec/blocklist.rsc
+CS_WHITELIST=/data/csroot/whitelist.txt
+WAF_BLOCKLIST=/data/waf/blocked.rsc
+WAF_WHITELIST=/data/wafstate/whitelist.txt
+HISTORY_LOG=/data/panel-history.log
 ```
 
 Панель пишет только вайт-листы (`CS_WHITELIST`, `WAF_WHITELIST`) и `HISTORY_LOG` —

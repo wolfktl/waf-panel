@@ -10,5 +10,6 @@ services:
     volumes:
       # Монтируем КАТАЛОГИ (не файлы!) — иначе атомарная перезапись ломает
       # file-mount (инод-пиннинг) и панель видит пустоту.
-      - /mnt/storage/data:/data                            # crowdsec/* и waf/*
-      - /mnt/storage/auto-block-waf/state:/data/wafstate   # whitelist.txt WAF
+      - /mnt/storage/data:/data                            # crowdsec/blocklist.rsc, waf/blocked.rsc
+      - /mnt/storage/crowdsec:/data/csroot                 # whitelist.txt (CrowdSec)
+      - /mnt/storage/auto-block-waf/state:/data/wafstate   # whitelist.txt (WAF)

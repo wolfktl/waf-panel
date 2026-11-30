@@ -76,15 +76,37 @@ def read_entries(src):
     return uniq
 
 
-def write_plain(src, entries):
-    """Атомарно записать плоский список (вайтлист) с правами 644."""
+def read_header(src):
+    """Ведущий блок комментариев/пустых строк файла (до первой записи)."""
+    lines = []
+    try:
+        with open(src["path"], encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.rstrip("\n")
+                if s.strip() == "" or s.lstrip().startswith("#"):
+                    lines.append(s)
+                else:
+                    break  # первая реальная запись — шапка закончилась
+    except FileNotFoundError:
+        return []
+    return lines
+
+
+def write_plain(src, entries, header=None):
+    """Атомарно записать плоский список (вайтлист) с правами 644, сохранив шапку."""
     path = src["path"]
     d = os.path.dirname(path) or "."
     os.makedirs(d, exist_ok=True)
+    parts = []
+    if header:
+        parts.append("\n".join(header).rstrip("\n"))
+    if entries:
+        parts.append("\n".join(entries))
+    content = ("\n".join(parts) + "\n") if parts else ""
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".wl-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(entries) + ("\n" if entries else ""))
+            f.write(content)
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)  # атомарный rename в том же каталоге
     finally:
@@ -250,7 +272,7 @@ def add(key):
     if v in entries:
         return redirect(url_for("show", key=key, msg=f"{v} уже в списке"))
     entries.append(v)
-    write_plain(s, entries)
+    write_plain(s, entries, read_header(s))
     log_history("add", v, key)
     return redirect(url_for("show", key=key, msg=f"Добавлено: {v}"))
 
@@ -265,7 +287,7 @@ def remove(key):
     if entries is None or raw not in entries:
         return redirect(url_for("show", key=key, msg=f"Нет в списке: {raw}", err=1))
     entries = [e for e in entries if e != raw]
-    write_plain(s, entries)
+    write_plain(s, entries, read_header(s))
     log_history("remove", raw, key)
     return redirect(url_for("show", key=key, msg=f"Удалено: {raw}"))
 
