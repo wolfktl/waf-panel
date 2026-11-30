@@ -7,12 +7,56 @@ WAF / CrowdSec panel — читает файлы блок-/вайт-листов
 """
 import os
 import re
+import hmac
+import hashlib
 import ipaddress
 import tempfile
-from datetime import datetime
-from flask import Flask, request, redirect, url_for, render_template_string, abort
+from datetime import datetime, timedelta
+from flask import Flask, request, redirect, url_for, render_template_string, abort, session
+from werkzeug.security import check_password_hash
 
 app = Flask(__name__)
+
+# ----------------------------- Авторизация ----------------------------------
+# Логин включается, когда задан PANEL_PASSWORD или PANEL_PASSWORD_HASH.
+# Пароль можно хранить хэшем (werkzeug): сгенерировать —
+#   python3 -c "from werkzeug.security import generate_password_hash as g; print(g('пароль'))"
+PANEL_USER = os.environ.get("PANEL_USER", "admin")
+PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "")
+PANEL_PASSWORD_HASH = os.environ.get("PANEL_PASSWORD_HASH", "")
+AUTH_ENABLED = bool(PANEL_PASSWORD or PANEL_PASSWORD_HASH)
+
+# SECRET_KEY для подписи сессии. Должен быть стабилен между воркерами gunicorn,
+# поэтому при отсутствии выводим его детерминированно из пароля (смена пароля
+# разлогинит всех — это ок).
+_sk = os.environ.get("SECRET_KEY", "")
+if not _sk:
+    _base = PANEL_PASSWORD_HASH or PANEL_PASSWORD or "insecure-dev-key"
+    _sk = hashlib.sha256(("waf-panel:" + _base).encode()).hexdigest()
+app.secret_key = _sk
+app.permanent_session_lifetime = timedelta(days=7)
+
+
+def _check_pw(p):
+    if PANEL_PASSWORD_HASH:
+        try:
+            return check_password_hash(PANEL_PASSWORD_HASH, p)
+        except Exception:
+            return False
+    if PANEL_PASSWORD:
+        return hmac.compare_digest(p, PANEL_PASSWORD)
+    return False
+
+
+@app.before_request
+def _require_login():
+    if not AUTH_ENABLED:
+        return
+    if request.endpoint in ("login", "healthz", "static"):
+        return
+    if session.get("auth"):
+        return
+    return redirect(url_for("login", next=request.path))
 
 # --- Источники: ключ -> (подпись, путь, редактируемый, тип, описание) ---
 def _src(label, env, default, editable, kind, desc):
@@ -175,8 +219,30 @@ tr:last-child td{border-bottom:0} td.ip{font-family:ui-monospace,Menlo,Consolas,
     <a href="{{ url_for('show', key='waf-block') }}" class="{{ 'active' if tab=='waf-block' }}">WAF Blocklist</a>
     <a href="{{ url_for('history') }}" class="{{ 'active' if tab=='history' }}">История</a>
   </nav>
+  {% if auth %}<a href="{{ url_for('logout') }}" class="right" style="color:var(--muted)">Выход →</a>{% endif %}
 </header>
 <main>{{ body }}</main></body></html>
+"""
+
+LOGIN = """
+<!doctype html><html lang=ru><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1"><title>Вход · {{ title }}</title>
+<style>
+body{margin:0;background:#0b0f17;color:#e6edf6;font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif;
+  display:flex;min-height:100vh;align-items:center;justify-content:center}
+.box{background:#121826;border:1px solid #263146;border-radius:14px;padding:30px;width:320px}
+h1{font-size:20px;margin:0 0 18px} label{display:block;color:#8aa0bd;font-size:13px;margin:12px 0 6px}
+input{width:100%;background:#1a2234;border:1px solid #263146;color:#e6edf6;border-radius:9px;padding:11px 14px}
+button{width:100%;margin-top:18px;background:#4c8dff;color:#fff;border:0;border-radius:9px;padding:12px;font-weight:600;cursor:pointer}
+.err{background:#2a1620;border:1px solid #ff5d6c;color:#ff8d98;border-radius:9px;padding:9px 12px;margin-bottom:12px;font-size:14px}
+</style></head><body>
+<form class="box" method="post">
+  <h1>🛡 {{ title }}</h1>
+  {% if err %}<div class="err">{{ err }}</div>{% endif %}
+  <label>Логин</label><input name="user" autofocus autocomplete="username">
+  <label>Пароль</label><input name="password" type="password" autocomplete="current-password">
+  <button type="submit">Войти</button>
+</form></body></html>
 """
 
 OVERVIEW = """
@@ -234,7 +300,33 @@ HISTORY_TPL = """
 
 
 def page(tab, body_html):
-    return render_template_string(BASE, title=PANEL_TITLE, tab=tab, body=body_html)
+    return render_template_string(BASE, title=PANEL_TITLE, tab=tab, body=body_html,
+                                  auth=AUTH_ENABLED)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not AUTH_ENABLED:
+        return redirect(url_for("overview"))
+    err = None
+    if request.method == "POST":
+        u = (request.form.get("user") or "").strip()
+        p = request.form.get("password") or ""
+        if hmac.compare_digest(u, PANEL_USER) and _check_pw(p):
+            session.permanent = True
+            session["auth"] = True
+            nxt = request.args.get("next") or url_for("overview")
+            if not nxt.startswith("/"):  # защита от open redirect
+                nxt = url_for("overview")
+            return redirect(nxt)
+        err = "Неверный логин или пароль"
+    return render_template_string(LOGIN, title=PANEL_TITLE, err=err)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login") if AUTH_ENABLED else url_for("overview"))
 
 
 @app.route("/")
