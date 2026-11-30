@@ -12,10 +12,14 @@ import hashlib
 import ipaddress
 import tempfile
 from datetime import datetime, timedelta
-from flask import Flask, request, redirect, url_for, render_template_string, abort, session
+from flask import Flask, request, redirect, url_for, render_template_string, abort, session, jsonify
 from werkzeug.security import check_password_hash
 
+import db
+import mikrotik
+
 app = Flask(__name__)
+db.init()
 
 # ----------------------------- Авторизация ----------------------------------
 # Логин включается, когда задан PANEL_PASSWORD или PANEL_PASSWORD_HASH.
@@ -217,11 +221,12 @@ tr:last-child td{border-bottom:0} td.ip{font-family:ui-monospace,Menlo,Consolas,
     <a href="{{ url_for('show', key='cs-block') }}" class="{{ 'active' if tab=='cs-block' }}">CS Blocklist</a>
     <a href="{{ url_for('show', key='waf-white') }}" class="{{ 'active' if tab=='waf-white' }}">WAF Whitelist</a>
     <a href="{{ url_for('show', key='waf-block') }}" class="{{ 'active' if tab=='waf-block' }}">WAF Blocklist</a>
+    <a href="{{ url_for('mikrotik_page') }}" class="{{ 'active' if tab=='mikrotik' }}">MikroTik</a>
     <a href="{{ url_for('history') }}" class="{{ 'active' if tab=='history' }}">История</a>
   </nav>
   {% if auth %}<a href="{{ url_for('logout') }}" class="right" style="color:var(--muted)">Выход →</a>{% endif %}
 </header>
-<main>{{ body }}</main></body></html>
+<main>{{ body|safe }}</main></body></html>
 """
 
 LOGIN = """
@@ -396,6 +401,189 @@ def history():
     except FileNotFoundError:
         pass
     return page("history", render_template_string(HISTORY_TPL, lines=lines))
+
+
+# =============================== MikroTik ===================================
+MT_SOURCE_FILES = {"cs": "cs-block", "waf": "waf-block"}  # что заливать
+
+MT_LIST = """
+<h1>MikroTik <span class="ro">({{ routers|length }})</span></h1>
+<p class="desc">Роутеры и ручной пуш списков в address-list. Пуш — по кнопке.</p>
+{% if msg %}<div class="flash {{ 'err' if err }}">{{ msg }}</div>{% endif %}
+<p><a href="{{ url_for('router_form') }}"><button>+ Добавить роутер</button></a></p>
+{% if routers %}
+<table><thead><tr><th>Имя</th><th>Хост</th><th>Способ</th><th>address-list</th><th>Статус</th><th style="width:360px">Действия</th></tr></thead><tbody>
+{% for r in routers %}
+<tr>
+  <td>{{ r.name }}</td><td class="ip">{{ r.host }}:{{ r.port }}</td>
+  <td>{{ 'SSH' if r.method=='ssh' else 'API' }}</td><td class="ip">{{ r.address_list }}</td>
+  <td>{{ 'вкл' if r.enabled else 'выкл' }}</td>
+  <td style="white-space:nowrap">
+    <form style="display:inline" method="post" action="{{ url_for('router_test', rid=r.id) }}"><button class="ghost">Тест</button></form>
+    <a href="{{ url_for('router_addrlist', rid=r.id) }}"><button type="button" class="ghost">Список</button></a>
+    <form style="display:inline" method="post" action="{{ url_for('router_push', rid=r.id, source='cs') }}"><button class="ghost">Push CS</button></form>
+    <form style="display:inline" method="post" action="{{ url_for('router_push', rid=r.id, source='waf') }}"><button class="ghost">Push WAF</button></form>
+    <a href="{{ url_for('router_form', rid=r.id) }}"><button type="button" class="ghost">✎</button></a>
+    <form style="display:inline" method="post" action="{{ url_for('router_delete', rid=r.id) }}" onsubmit="return confirm('Удалить роутер {{ r.name }}?')"><button class="danger">✕</button></form>
+  </td>
+</tr>
+{% endfor %}
+</tbody></table>
+{% else %}<div class="empty">Роутеров нет. Добавьте первый.</div>{% endif %}
+"""
+
+MT_FORM = """
+<h1>{{ 'Изменить' if r else 'Новый' }} роутер</h1>
+{% if msg %}<div class="flash err">{{ msg }}</div>{% endif %}
+<form method="post" class="card" style="max-width:560px">
+<label>Имя</label><input type=text name=name value="{{ r.name if r }}" required>
+<div style="display:flex;gap:10px">
+  <div style="flex:2"><label>Хост / IP</label><input type=text name=host value="{{ r.host if r }}" required></div>
+  <div style="flex:1"><label>Порт</label><input type=text name=port value="{{ r.port if r else 22 }}"></div>
+</div>
+<label>Способ</label>
+<select name=method>
+  <option value=ssh {{ 'selected' if r and r.method=='ssh' }}>SSH (scp + import)</option>
+  <option value=api {{ 'selected' if r and r.method=='api' }}>REST API (RouterOS v7, https)</option>
+</select>
+<label>Пользователь</label><input type=text name=username value="{{ r.username if r }}">
+<label>Пароль / токен {{ '(пусто — оставить прежний)' if r }}</label>
+<input type=password name=secret autocomplete=new-password>
+<label>Путь к SSH-ключу (необязательно, вместо пароля; для SSH)</label>
+<input type=text name=key_path value="{{ r.key_path if r }}" placeholder="/data/keys/mikrotik_id_rsa">
+<label>Имя address-list на роутере</label>
+<input type=text name=address_list value="{{ r.address_list if r else 'waf_blacklist' }}">
+<label><input type=checkbox name=verify_tls {{ 'checked' if r and r.verify_tls }}> проверять TLS-сертификат (API)</label>
+<label><input type=checkbox name=enabled {{ 'checked' if (not r) or r.enabled }}> включён</label>
+<div style="margin-top:16px"><button type=submit>Сохранить</button>
+  <a href="{{ url_for('mikrotik_page') }}"><button type=button class=ghost>Отмена</button></a></div>
+</form>
+<style>select{background:var(--panel2);border:1px solid var(--bd);color:var(--fg);border-radius:9px;padding:10px 14px;width:100%}
+.card label{display:block;color:var(--muted);font-size:13px;margin:12px 0 6px}</style>
+"""
+
+MT_ADDRLIST = """
+<h1>{{ r.name }} · address-list <span class="ro">{{ listname }}</span></h1>
+<p><a href="{{ url_for('mikrotik_page') }}">← к роутерам</a></p>
+{% if err %}<div class="flash err">{{ err }}</div>{% endif %}
+{% if items is not none %}
+<p class="desc">Записей на роутере: {{ items|length }}</p>
+{% if items %}
+<table><thead><tr><th>Адрес</th><th>Timeout</th><th style="width:120px">Действие</th></tr></thead><tbody>
+{% for it in items %}
+<tr><td class="ip">{{ it.address }}</td><td>{{ it.timeout }}</td>
+<td><form method="post" action="{{ url_for('router_remove', rid=r.id) }}" onsubmit="return confirm('Снять {{ it.address }}?')">
+<input type=hidden name=address value="{{ it.address }}"><button class="danger">Снять</button></form></td></tr>
+{% endfor %}
+</tbody></table>
+{% else %}<div class="empty">Список пуст.</div>{% endif %}
+{% endif %}
+"""
+
+MT_JOB = """
+<h1>Пуш на {{ r.name }}</h1>
+<p><a href="{{ url_for('mikrotik_page') }}">← к роутерам</a></p>
+<div class="card" id="box"><div id="st">Запуск…</div><div class="ro" id="pr" style="margin-top:8px"></div></div>
+<script>
+const jid="{{ job_id }}";
+async function poll(){
+  const r=await fetch("{{ url_for('router_job', job_id='JID') }}".replace('JID',jid));
+  const j=await r.json();
+  const st=document.getElementById('st'), pr=document.getElementById('pr');
+  if(j.status==='running'){ st.textContent='Идёт пуш…'; pr.textContent=(j.total? (j.done+'/'+j.total+', ошибок '+j.errors):'подключение/импорт…'); setTimeout(poll,1200); }
+  else if(j.status==='done'){ st.textContent='✓ Готово'; pr.textContent=j.log||''; }
+  else if(j.status==='error'){ st.textContent='✗ Ошибка'; pr.textContent=j.log||''; }
+  else { st.textContent='нет данных о задаче'; }
+}
+poll();
+</script>
+"""
+
+
+def _form_router():
+    f = request.form
+    return {
+        "name": (f.get("name") or "").strip(), "host": (f.get("host") or "").strip(),
+        "port": (f.get("port") or "22").strip() or "22", "method": f.get("method", "ssh"),
+        "username": (f.get("username") or "").strip(),
+        "secret_kind": "token" if f.get("method") == "api" else "password",
+        "key_path": (f.get("key_path") or "").strip(),
+        "address_list": (f.get("address_list") or "waf_blacklist").strip(),
+        "verify_tls": bool(f.get("verify_tls")), "enabled": bool(f.get("enabled")),
+    }
+
+
+@app.route("/mikrotik")
+def mikrotik_page():
+    return page("mikrotik", render_template_string(
+        MT_LIST, routers=db.list_routers(),
+        msg=request.args.get("msg"), err=request.args.get("err")))
+
+
+@app.route("/mikrotik/router", methods=["GET", "POST"])
+@app.route("/mikrotik/router/<int:rid>", methods=["GET", "POST"])
+def router_form(rid=None):
+    r = db.get_router(rid) if rid else None
+    if request.method == "POST":
+        data = _form_router()
+        if not data["name"] or not data["host"]:
+            return page("mikrotik", render_template_string(MT_FORM, r=r or data, msg="Имя и хост обязательны"))
+        secret = request.form.get("secret") or ""
+        if rid:
+            db.update_router(rid, data, secret if secret else None)
+        else:
+            db.add_router(data, secret)
+        return redirect(url_for("mikrotik_page", msg="Сохранено"))
+    return page("mikrotik", render_template_string(MT_FORM, r=r, msg=None))
+
+
+@app.route("/mikrotik/router/<int:rid>/delete", methods=["POST"])
+def router_delete(rid):
+    db.delete_router(rid)
+    return redirect(url_for("mikrotik_page", msg="Роутер удалён"))
+
+
+@app.route("/mikrotik/router/<int:rid>/test", methods=["POST"])
+def router_test(rid):
+    r = db.get_router(rid) or abort(404)
+    ok, info = mikrotik.test(r, db.get_secret(rid))
+    return redirect(url_for("mikrotik_page",
+                            msg=("✓ " if ok else "✗ ") + r["name"] + ": " + info[:200],
+                            err=None if ok else 1))
+
+
+@app.route("/mikrotik/router/<int:rid>/list")
+def router_addrlist(rid):
+    r = db.get_router(rid) or abort(404)
+    items, err = mikrotik.list_addrlist(r, db.get_secret(rid))
+    return page("mikrotik", render_template_string(
+        MT_ADDRLIST, r=r, listname=r["address_list"], items=items, err=err))
+
+
+@app.route("/mikrotik/router/<int:rid>/remove", methods=["POST"])
+def router_remove(rid):
+    r = db.get_router(rid) or abort(404)
+    addr = (request.form.get("address") or "").strip()
+    ok, info = mikrotik.remove_addr(r, db.get_secret(rid), addr)
+    return redirect(url_for("router_addrlist", rid=rid))
+
+
+@app.route("/mikrotik/router/<int:rid>/push/<source>", methods=["POST"])
+def router_push(rid, source):
+    r = db.get_router(rid) or abort(404)
+    key = MT_SOURCE_FILES.get(source)
+    if not key:
+        abort(404)
+    path = SOURCES[key]["path"]
+    if not os.path.isfile(path):
+        return redirect(url_for("mikrotik_page", msg=f"Нет файла для пуша: {path}", err=1))
+    job_id = mikrotik.start_push(rid, path, r["address_list"])
+    return page("mikrotik", render_template_string(MT_JOB, r=r, job_id=job_id))
+
+
+@app.route("/mikrotik/job/<job_id>")
+def router_job(job_id):
+    return jsonify(mikrotik.get_job(job_id))
 
 
 @app.route("/healthz")
