@@ -1,0 +1,14 @@
+services:
+  waf-panel:
+    build: ./app
+    container_name: waf-panel
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Без TLS. Закрой файрволом или поставь nginx+TLS перед панелью.
+      - "0.0.0.0:8088:8000"
+    volumes:
+      # Монтируем КАТАЛОГИ (не файлы!) — иначе атомарная перезапись ломает
+      # file-mount (инод-пиннинг) и панель видит пустоту.
+      - /mnt/storage/data:/data                            # crowdsec/* и waf/*
+      - /mnt/storage/auto-block-waf/state:/data/wafstate   # whitelist.txt WAF
